@@ -1,0 +1,5 @@
+CFBundleDisplayName = "타임팝";
+NSCalendarsFullAccessUsageDescription = "일정 시작 시간에 맞춰 화면에 알림을 띄우기 위해 캘린더 접근이 필요합니다.";
+NSCalendarsUsageDescription = "일정 시작 시간에 맞춰 화면에 알림을 띄우기 위해 캘린더 접근이 필요합니다.";
+NSRemindersFullAccessUsageDescription = "시간이 지정된 할 일을 화면 알림으로 띄우기 위해 미리알림 접근이 필요합니다.";
+NSRemindersUsageDescription = "시간이 지정된 할 일을 화면 알림으로 띄우기 위해 미리알림 접근이 필요합니다.";

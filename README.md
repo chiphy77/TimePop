@@ -102,6 +102,8 @@ In a macOS GUI session, `bash scripts/test-settings-ui.sh` checks the settings c
 
 `bash scripts/test-alert-ui.sh` checks the full-screen board, compact modes, redaction and mode menus with virtual schedules/displays and fake link actions. Optionally pass an absolute output directory for PNG previews. Preview rendering briefly orders a fixture window behind other apps; tests never open real meeting links, request calendar permissions or restart the installed app.
 
+Run `bash scripts/check-running.sh` for a read-only check of the installed version, signature, running login agent, executable path and startup permission logs. See [validation results and remaining real-use checks (Korean)](docs/VALIDATION.md) for the exact scope and unverified scenarios.
+
 ## Roadmap
 
 See the [detailed update plan (Korean)](docs/ROADMAP.md) for full-screen alerts, simultaneous alerts, calendar selection, and meeting/presentation modes.
@@ -192,6 +194,8 @@ cd TimePop
 ### 향후 계획
 
 [상세 업데이트 기획안](docs/ROADMAP.md)에 전체화면·다중 알림, 캘린더 선택, 회의·발표 모드와 구현·검증 순서를 정리했습니다.
+
+[검증 기록과 실사용 확인 절차](docs/VALIDATION.md)에서 자동 검증·실행 상태 확인 결과와 아직 남은 실제 회의·화면 공유 검증을 구분합니다.
 
 - [x] **알림 캘린더 선택** — 설정 화면에서 선택한 캘린더의 일정만 알림 표시. 모두 해제하면 캘린더 일정 알림 중지. 선택 내용은 앱 재시작 후에도 유지.
 - [x] **수동 회의·발표 모드** — 작은 알림, 발표 내용 숨김·지정 화면, 유지 시간과 자동 종료.

@@ -5,10 +5,11 @@ cd "$(dirname "$0")/.."
 
 APP="build/TimePop.app"
 rm -rf "$APP" build/obj
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" build/obj
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" build/obj build/module-cache
 
 for ARCH in arm64 x86_64; do
   swiftc -swift-version 5 -O -target "$ARCH-apple-macos14.0" \
+    -module-cache-path "$PWD/build/module-cache" \
     -o "build/obj/TimePop-$ARCH" Sources/*.swift \
     -framework Cocoa -framework EventKit
 done

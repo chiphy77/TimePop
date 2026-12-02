@@ -76,6 +76,8 @@ Log: `~/Library/Logs/TimePop.log`
 Alert history, snooze reservations and per-occurrence mutes: `~/Library/Application Support/TimePop/alerts.json`.
 Only item identifiers and scheduling state are stored there, not event titles or notes. A changed start time cancels the old snooze and follows the updated schedule. A deleted, canceled, completed, or excluded item is removed from pending snoozes. Normal late alerts and overdue snoozes have a two-minute grace period; snoozes can explicitly be scheduled after an event starts.
 
+Starting with 0.3.1, the running app writes a local `diagnostics.json` in the same directory, at most once per minute while it runs. It includes permission state, selected/available calendar counts, today's event times and exclusion flags, the last poll time and delivery counts. Titles, notes, meeting links, account names and item identifiers are omitted. This helps distinguish a failed lookup from a timer or presentation problem; startup permission logs alone do not establish ongoing alert health.
+
 The first upgrade to identifier-based alert history may repeat a previously shown alert once. The old title-based history cannot reliably distinguish separate events and is not imported; existing settings are preserved.
 
 ## Alert screen

@@ -70,6 +70,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var requestingReminderAccess = false
     private var lastAlertSoundAt = Date.distantPast
     private var lastSavedState: AlertSchedulerState?
+    private let launchedAt = Date()
+    private var lastTickAt: Date?
+    private var lastReminderFetchAt: Date?
+    private var lastDiagnosticAt = Date.distantPast
+    private var eventCandidates = 0
+    private var deliveryCount = 0
     private lazy var stateFile = AlertStateFile(url: Config.url.deletingLastPathComponent().appendingPathComponent("alerts.json"))
     private lazy var scheduler: AlertScheduler = {
         do {
@@ -161,6 +167,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func tick() {
+        lastTickAt = Date()
         refreshMode()
         if Config.reloadIfChanged() { sourceRevision += 1 }
         settingsWindow?.refreshAvailability()
@@ -170,13 +177,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for alert in scheduler.state.muted.values { tracking[alert.key] = alert }
         for item in presenter.orderedItems { tracking[item.key] = item.scheduled }
         // Calendar events and pending snoozes never wait for an async reminder fetch.
-        apply(provider.immediateSnapshot(now: Date(), config: CFG, tracking: Array(tracking.values)), tracking: tracking)
+        let immediate = provider.immediateSnapshot(now: Date(), config: CFG, tracking: Array(tracking.values))
+        eventCandidates = immediate.items.count
+        apply(immediate, tracking: tracking)
+        recordDiagnostics()
         guard !refreshing else { refreshRequested = true; return }
         refreshing = true
         let revision = sourceRevision
         provider.refreshReminders(now: Date(), config: CFG, tracking: Array(tracking.values)) { [weak self] snapshot in
             guard let self else { return }
             self.refreshing = false
+            self.lastReminderFetchAt = Date()
             // Store changes invalidate an in-flight snapshot; periodic refreshes are coalesced.
             if revision == self.sourceRevision { self.apply(snapshot, tracking: tracking) }
             if self.refreshRequested || revision != self.sourceRevision {
@@ -215,6 +226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             $0.reference.kind != .preview || scheduler.state.snoozes[$0.key] != nil
         }.map { $0.scheduled }.sorted { $0.start < $1.start }
         let deliveries = scheduler.deliveries(for: scheduled, now: now, offsets: OFFSETS)
+        deliveryCount += deliveries.count
         persistScheduler()
         // A batch produces one sound even if many schedules become due together.
         if !deliveries.isEmpty {
@@ -231,6 +243,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let activePreviews = Set(presenter.items.keys).union(scheduler.state.snoozes.keys).union(scheduler.state.muted.keys)
         previews = previews.filter { activePreviews.contains($0.key) }
         updateStatusTitle(now: now)
+    }
+
+    private func recordDiagnostics() {
+        let now = Date()
+        guard now.timeIntervalSince(lastDiagnosticAt) >= 60 else { return }
+        let report = AlertRuntimeDiagnostics(recordedAt: now, launchedAt: launchedAt,
+            lastTickAt: lastTickAt, lastReminderFetchAt: lastReminderFetchAt, reminderFetchPending: refreshing,
+            eventCandidates: eventCandidates, reminderCandidates: cachedReminders.count,
+            deliveries: deliveryCount, pendingAlerts: presenter.inbox.alerts.count,
+            visibleWindows: presenter.windows.count + presenter.compactWindows.count,
+            mode: modeSession.mode.rawValue, calendar: provider.diagnostics(now: now, config: CFG))
+        do {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(report).write(to: Config.url.deletingLastPathComponent().appendingPathComponent("diagnostics.json"), options: .atomic)
+            lastDiagnosticAt = now
+            log("알림 점검: 권한 \(report.calendar.eventAccess), 선택 \(report.calendar.selectedCalendars)개, 오늘 대상 \(report.calendar.todayEligibleEvents)건, 생성 \(report.deliveries)건")
+        } catch { log("알림 진단 저장 실패: \(error)") }
     }
 
     private func persistScheduler() {

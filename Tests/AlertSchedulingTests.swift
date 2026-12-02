@@ -21,6 +21,7 @@ struct AlertSchedulingTests {
         let tests: [(String, () throws -> Void)] = [
             ("10분·5분·정각에 한 번씩만 표시", stagedAlerts),
             ("늦은 시작과 절전 복귀 시 가장 최근 단계만 표시", lateDelivery),
+            ("한국 시각 오전·오후 구분과 정각 직후 복귀", koreanScheduleTimes),
             ("동시 일정과 중복 조회 결과 구분", simultaneousEvents),
             ("같은 식별자의 다른 캘린더와 반복 회차 구분", identities),
             ("다시 알림 중 정규 단계 억제와 정각 병합", snoozeCollision),
@@ -76,6 +77,24 @@ struct AlertSchedulingTests {
         let output = scheduler.deliveries(for: [alert()], now: start.addingTimeInterval(20), offsets: [10, 5, 0])
         try expect(output.count == 1 && output[0].offset == 0, "지난 세 단계를 동시에 표시하지 않아야 함")
         try expect(scheduler.deliveries(for: [alert()], now: start.addingTimeInterval(35), offsets: [10, 5, 0]).isEmpty, "복귀 후 중복 표시 금지")
+    }
+
+    static func koreanScheduleTimes() throws {
+        let formatter = ISO8601DateFormatter()
+        let morning = formatter.date(from: "2026-01-01T11:30:00+09:00")!
+        let evening = formatter.date(from: "2026-01-01T23:30:00+09:00")!
+        let wake = formatter.date(from: "2026-01-01T11:30:35+09:00")!
+        let morningAlert = alert("morning", start: morning)
+        let eveningAlert = alert("evening", start: evening)
+        var scheduler = AlertScheduler()
+        let delivered = scheduler.deliveries(for: [morningAlert, eveningAlert], now: wake, offsets: [20, 10, 5, 0])
+        try expect(delivered.count == 1 && delivered[0].alert.key == morningAlert.key && delivered[0].offset == 0,
+                   "오전 정각 35초 후 복귀하면 오전 일정만 한 번 표시")
+        try expect(scheduler.deliveries(for: [morningAlert, eveningAlert], now: wake.addingTimeInterval(15), offsets: [20, 10, 5, 0]).isEmpty,
+                   "오후 일정을 오전에 당겨 표시하지 않고 오전 일정은 중복 표시하지 않음")
+        let eveningNotice = evening.addingTimeInterval(-1200)
+        let later = scheduler.deliveries(for: [eveningAlert], now: eveningNotice, offsets: [20, 10, 5, 0])
+        try expect(later.count == 1 && later[0].offset == 20, "오후 11시 30분 일정은 오후 11시 10분에 첫 알림")
     }
 
     static func simultaneousEvents() throws {

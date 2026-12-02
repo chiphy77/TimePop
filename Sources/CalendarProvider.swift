@@ -21,6 +21,34 @@ final class CalendarProvider {
     var eventsOK: Bool { EKEventStore.authorizationStatus(for: .event) == .fullAccess }
     var remindersOK: Bool { EKEventStore.authorizationStatus(for: .reminder) == .fullAccess }
 
+    func diagnostics(now: Date, config: Config) -> CalendarDiagnostics {
+        func access(_ kind: EKEntityType) -> String {
+            switch EKEventStore.authorizationStatus(for: kind) {
+            case .notDetermined: return "notDetermined"
+            case .restricted: return "restricted"
+            case .denied: return "denied"
+            case .fullAccess: return "fullAccess"
+            case .writeOnly: return "writeOnly"
+            @unknown default: return "unknown"
+            }
+        }
+        let calendars = eventsOK ? store.calendars(for: .event).filter { $0.type != .birthday } : []
+        let selected = calendars.filter { config.includesEventCalendar(id: $0.calendarIdentifier, title: $0.title) }
+        let missing = Set(config.selectedCalendarIDs ?? []).subtracting(calendars.map { $0.calendarIdentifier })
+        let start = Calendar.current.startOfDay(for: now)
+        let end = Calendar.current.date(byAdding: .day, value: 1, to: start)!
+        let events = calendars.isEmpty ? [] : store.events(matching: store.predicateForEvents(withStart: start, end: end, calendars: calendars))
+        return CalendarDiagnostics(eventAccess: access(.event), reminderAccess: access(.reminder),
+            availableCalendars: calendars.count, selectedCalendars: selected.count,
+            unavailableSelections: missing.count, todayEligibleEvents: self.events(from: start, to: end, config: config).count,
+            todayEvents: events.sorted { $0.startDate < $1.startDate }.map { event in
+                DiagnosticEvent(start: event.startDate, end: event.endDate,
+                    selected: config.includesEventCalendar(id: event.calendar.calendarIdentifier, title: event.calendar.title),
+                    allDay: event.isAllDay, canceled: event.status == .canceled,
+                    declined: event.attendees?.first(where: { $0.isCurrentUser })?.participantStatus == .declined)
+            })
+    }
+
     func settingsSnapshot(config: Config) -> CalendarSettingsSnapshot {
         let access: CalendarAccessState
         switch EKEventStore.authorizationStatus(for: .event) {

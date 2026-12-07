@@ -49,6 +49,48 @@ private final class DashboardFixture {
     }
 }
 
+private final class AlertStatusFixture {
+    var now = Date(timeIntervalSince1970: 1_796_088_600)
+    var config = Config()
+    var scheduler = AlertScheduler()
+    var sources: [AlertStatusSource] = []
+    var eventAccess = true
+    var reminderAccess = true
+    var redacted = false
+    var failSave = false
+    var restored: [AlertReference] = []
+    var permissionRequests: [Bool] = []
+    var testRequests = 0
+    var settingsRequests = 0
+
+    init() {
+        config.selectedCalendarIDs = ["work"]
+        for (id, calendar, title, offset) in [("a", "work", "고객 미팅", 600.0), ("b", "work", "보고서 제출", 3600.0), ("c", "personal", "개인 일정", 7200.0)] {
+            let alert = ScheduledAlert(reference: AlertReference(kind: .event, calendarID: calendar, itemID: id, occurrence: nil), start: now.addingTimeInterval(offset))
+            sources.append(AlertStatusSource(alert: alert, title: title, calendar: calendar == "work" ? "회사업무" : "개인 캘린더", account: "가상 계정", available: true))
+        }
+        scheduler.mute(sources[0].alert)
+        scheduler.mute(sources[2].alert)
+    }
+
+    func snapshot() -> AlertStatusSnapshot {
+        AlertStatusSnapshot(rows: sources.map { AlertStatusRow.make(source: $0, config: config, state: scheduler.state,
+            eventsAccess: eventAccess, remindersAccess: reminderAccess, now: now) }, eventsAccess: eventAccess,
+            remindersAccess: reminderAccess, includesReminders: config.includeReminders, selectedCalendars: config.selectedCalendarIDs?.count ?? 0,
+            unavailableCalendars: 0, lastTickAt: now, modeLabel: redacted ? "발표 모드" : "일반 모드", redacted: redacted)
+    }
+
+    func controller() -> AlertStatusWindowController {
+        AlertStatusWindowController(loadSnapshot: { [unowned self] in self.snapshot() }, restoreAlert: { [unowned self] reference in
+            if self.failSave { throw AlertRestoreError.saving }
+            guard self.scheduler.unmute(reference, now: self.now, offsets: self.config.alertMinutesBefore) else { throw AlertRestoreError.unavailable }
+            self.restored.append(reference)
+        }, openSettings: { [unowned self] in self.settingsRequests += 1 },
+           openPermissions: { [unowned self] in self.permissionRequests.append($0) },
+           scheduleTest: { [unowned self] in self.testRequests += 1 })
+    }
+}
+
 @main
 struct AlertDashboardTests {
     static func main() throws {
@@ -78,7 +120,16 @@ struct AlertDashboardTests {
             ("발표 지정 화면 연결 해제 시 전체 보기에서도 내용 숨김", presentationDisconnect),
             ("모드 종료 시 미처리 보존과 다음 알림 일반 표시", modeEnding),
             ("작은 알림의 닫기·재열기와 버튼 배치", compactReopen),
-            ("메뉴의 유지 시간과 표시 화면 선택 동작", modeMenu)
+            ("메뉴의 유지 시간과 표시 화면 선택 동작", modeMenu),
+            ("알림 상태 창에서 선택 해제와 개별 끄기 구분", statusWindowReasons),
+            ("꺼둔 알림 필터와 한 일정만 복구", statusWindowRestore),
+            ("복구 저장 실패를 성공으로 안내하지 않음", statusWindowSaveFailure),
+            ("발표 상태 창의 제목·캘린더 숨김과 복구 차단", statusWindowPrivacy),
+            ("권한 확인 버튼과 빈 목록 안내", statusWindowPermissions),
+            ("최소 창 크기에서 상태·행동 컨트롤 배치", statusWindowLayout),
+            ("예약 테스트 버튼과 원본 일정 변경 없는 안내", statusWindowTest),
+            ("상태 갱신 후 예전 버튼이 다른 일정을 바꾸지 않음", statusWindowStaleAction),
+            ("복구·정각 표시·다시 알림·상태 복원 통합", restoredDeliveryIntegration)
         ]
         for (name, test) in tests { try test(); print("PASS \(name)") }
         if CommandLine.arguments.count > 1 { try previews(directory: CommandLine.arguments[1]) }
@@ -454,6 +505,140 @@ struct AlertDashboardTests {
         try verify(display == "right" && targets.items.contains { $0.title.contains("찾을 수 없음") }, "표시 화면 선택과 연결 해제 상태 안내")
     }
 
+
+    static func statusWindowReasons() throws {
+        let f = AlertStatusFixture()
+        let view = f.controller()
+        defer { view.close() }
+        try verify(view.displayedRows.count == 3, "선택 해제한 일정도 이유와 함께 표시")
+        try verify(view.displayedRows[0].reason == .muted && view.displayedRows[2].reason == .calendarExcluded, "개별 끄기와 캘린더 선택 해제 구분")
+        let summary = try find("status-summary", in: view.window!.contentView!, as: NSTextField.self)
+        try verify(summary.stringValue.contains("꺼둔 알림 2개"), "꺼둔 개수를 메뉴와 같은 기준으로 표시")
+    }
+
+    static func statusWindowRestore() throws {
+        let f = AlertStatusFixture(), controller = f.controller()
+        defer { controller.close() }
+        let filter = try find("status-muted-filter", in: controller.window!.contentView!, as: NSButton.self)
+        filter.performClick(nil)
+        try verify(controller.displayedRows.count == 2, "꺼둔 알림만 표시")
+        let button = controller.tableView(controller.table, viewFor: controller.table.tableColumns[3], row: 0) as! NSButton
+        button.performClick(nil)
+        try verify(f.restored == [f.sources[0].alert.reference], "누른 회차만 복구")
+        try verify(controller.displayedRows.count == 1 && f.scheduler.state.muted[f.sources[2].alert.key] != nil, "다른 일정의 설정 보존")
+        let feedback = try find("status-feedback", in: controller.window!.contentView!, as: NSTextField.self)
+        try verify(feedback.stringValue.contains("지난 알림은 다시"), "지나간 알림을 재표시하지 않는 범위 설명")
+    }
+
+    static func statusWindowSaveFailure() throws {
+        let f = AlertStatusFixture(), controller = f.controller()
+        defer { controller.close() }
+        f.failSave = true
+        let button = controller.tableView(controller.table, viewFor: controller.table.tableColumns[3], row: 0) as! NSButton
+        button.performClick(nil)
+        let feedback = try find("status-feedback", in: controller.window!.contentView!, as: NSTextField.self)
+        try verify(f.restored.isEmpty && controller.displayedRows[0].isMuted && feedback.stringValue.contains("저장하지 못해"), "실패하면 끄기를 유지하고 재시도 안내")
+    }
+
+    static func statusWindowPrivacy() throws {
+        let f = AlertStatusFixture(), controller = f.controller()
+        defer { controller.close() }
+        f.redacted = true
+        controller.reload()
+        var strings = ""
+        for row in controller.displayedRows.indices {
+            for column in controller.table.tableColumns {
+                if let cell = controller.tableView(controller.table, viewFor: column, row: row) {
+                    for view in allViews(cell) {
+                        strings += (view.toolTip ?? "") + (view.accessibilityLabel() ?? "")
+                        if let text = view as? NSTextField { strings += text.stringValue }
+                    }
+                    if let button = cell as? NSButton { try verify(!button.isEnabled, "내용 숨김 상태에서는 복구 차단") }
+                }
+            }
+        }
+        for source in f.sources {
+            try verify(!strings.contains(source.title) && !strings.contains(source.account) && !strings.contains(source.calendar), "본문·툴팁·접근성에 개인 일정 정보 없음")
+        }
+        try verify(f.restored.isEmpty, "내용을 보지 못한 상태에서 설정을 바꾸지 않음")
+    }
+
+    static func statusWindowPermissions() throws {
+        let f = AlertStatusFixture()
+        f.eventAccess = false; f.reminderAccess = false; f.sources = []
+        let controller = f.controller()
+        defer { controller.close() }
+        let content = controller.window!.contentView!
+        let event = try find("status-event-permission", in: content, as: NSButton.self)
+        let reminder = try find("status-reminder-permission", in: content, as: NSButton.self)
+        try verify(!event.isHidden && !reminder.isHidden, "빠진 권한마다 확인 버튼 제공")
+        event.performClick(nil); reminder.performClick(nil)
+        try verify(f.permissionRequests == [false, true], "각 권한의 올바른 경로 호출")
+        let issues = try find("status-issues", in: content, as: NSTextField.self)
+        try verify(issues.stringValue.contains("접근 권한") && issues.stringValue.contains("일정이 없습니다"), "권한 없음과 빈 목록을 안내")
+    }
+
+    static func statusWindowLayout() throws {
+        let f = AlertStatusFixture()
+        f.eventAccess = false; f.reminderAccess = false
+        let controller = f.controller()
+        defer { controller.close() }
+        let window = controller.window!
+        window.setFrame(NSRect(origin: .zero, size: window.minSize), display: false)
+        controller.reload()
+        let content = window.contentView!
+        for id in ["status-summary", "status-issues", "status-muted-filter", "status-test", "status-feedback", "status-table"] {
+            let control = try find(id, in: content, as: NSView.self)
+            let frame = control.convert(control.bounds, to: content)
+            try verify(frame.minX >= -1 && frame.maxX <= content.bounds.width + 1 && frame.minY >= -1 && frame.maxY <= content.bounds.height + 1, "최소 창 크기에서 컨트롤 잘림: \(id) \(frame)")
+        }
+        try verify(controller.table.enclosingScrollView!.frame.height >= 160, "목록을 읽을 공간 확보")
+    }
+
+    static func statusWindowTest() throws {
+        let f = AlertStatusFixture(), controller = f.controller()
+        defer { controller.close() }
+        let button = try find("status-test", in: controller.window!.contentView!, as: NSButton.self)
+        button.performClick(nil)
+        let feedback = try find("status-feedback", in: controller.window!.contentView!, as: NSTextField.self)
+        try verify(f.testRequests == 1 && feedback.stringValue.contains("30초") && feedback.stringValue.contains("원본 캘린더"), "테스트의 시간과 변경 범위 명시")
+    }
+
+    static func statusWindowStaleAction() throws {
+        let f = AlertStatusFixture(), controller = f.controller()
+        defer { controller.close() }
+        let oldButton = controller.tableView(controller.table, viewFor: controller.table.tableColumns[3], row: 0) as! NSButton
+        _ = f.scheduler.unmute(f.sources[0].alert.reference, now: f.now, offsets: [10, 5, 0])
+        controller.reload()
+        oldButton.performClick(nil)
+        try verify(f.restored.isEmpty && f.scheduler.state.muted[f.sources[2].alert.key] != nil, "오래된 버튼은 다른 대상이나 이미 복구한 상태를 바꾸지 않음")
+    }
+
+    static func restoredDeliveryIntegration() throws {
+        let f = DashboardFixture()
+        let item = f.item("integration", offset: 300)
+        var scheduler = AlertScheduler()
+        scheduler.mute(item.scheduled)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = AlertStateFile(url: directory.appendingPathComponent("alerts.json"))
+        scheduler = try file.restoringMutedAlert(in: scheduler, alert: item.scheduled, now: f.now, offsets: [10, 5, 0])!
+        try verify(scheduler.deliveries(for: [item.scheduled], now: f.now, offsets: [10, 5, 0]).isEmpty, "복구 즉시 지난 단계 재생 없음")
+        f.now = item.start
+        let initial = scheduler.deliveries(for: [item.scheduled], now: f.now, offsets: [10, 5, 0])
+        if !initial.isEmpty { f.presenter.receive([item]) }
+        try verify(initial.count == 1 && f.presenter.windows.count == 2, "복구 후 정각에 실제 AppKit 알림 화면 생성")
+        f.presenter.onSnooze = { value, date in scheduler.snooze(value.scheduled, until: date) }
+        f.presenter.handle(.snooze, key: item.key)
+        try file.save(scheduler.state)
+        scheduler = AlertScheduler(state: try file.load())
+        f.now = f.now.addingTimeInterval(300)
+        let output = scheduler.deliveries(for: [item.scheduled], now: f.now, offsets: [10, 5, 0])
+        if !output.isEmpty { f.presenter.receive([item]) }
+        try verify(output.count == 1 && output[0].offset == nil && f.presenter.windows.count == 2, "다시 알림 저장 복원 후 실제 화면 생성")
+        try verify(scheduler.deliveries(for: [item.scheduled], now: f.now.addingTimeInterval(15), offsets: [10, 5, 0]).isEmpty, "다시 알림 중복 없음")
+    }
+
     static func previews(directory: String) throws {
         let f = DashboardFixture()
         f.displays = [f.displays[0]]
@@ -486,6 +671,13 @@ struct AlertDashboardTests {
         RunLoop.main.run(until: Date().addingTimeInterval(0.2))
         try export(wideWindow.contentView!, to: URL(fileURLWithPath: directory).appendingPathComponent("centered-wide-alert.png"))
         wide.presenter.hide()
+        let statusFixture = AlertStatusFixture()
+        let statusWindow = statusFixture.controller()
+        statusWindow.window?.orderBack(nil)
+        statusWindow.window?.displayIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        try export(statusWindow.window!.contentView!, to: URL(fileURLWithPath: directory).appendingPathComponent("alert-status.png"))
+        statusWindow.close()
         for (mode, display, filename) in [(AlertMode.meeting, nil as String?, "meeting-mode.png"),
                                            (.presentation, nil, "presentation-mode.png"),
                                            (.presentation, "left", "chosen-display-mode.png")] {

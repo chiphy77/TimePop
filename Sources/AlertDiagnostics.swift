@@ -29,6 +29,8 @@ struct AlertRuntimeDiagnostics: Codable {
     let eventCandidates: Int
     let reminderCandidates: Int
     let deliveries: Int
+    let mutedAlerts: Int
+    let snoozedAlerts: Int
     let pendingAlerts: Int
     let visibleWindows: Int
     let mode: String

@@ -74,10 +74,27 @@ struct AlertScheduler {
         state.snoozes.removeValue(forKey: alert.key)
     }
 
+    @discardableResult
+    mutating func unmute(_ reference: AlertReference, now: Date, offsets: [Int]) -> Bool {
+        guard let alert = state.muted.removeValue(forKey: reference.key) else { return false }
+        reconcile(alert)
+        // Restoring enables future stages without replaying elapsed notifications.
+        let passed = Config.validOffsets(offsets).filter {
+            alert.start.addingTimeInterval(-Double($0) * 60) <= now
+        }
+        mark(passed, for: alert)
+        return true
+    }
+
     mutating func cancel(_ reference: AlertReference) {
         state.snoozes.removeValue(forKey: reference.key)
         state.fired.removeValue(forKey: reference.key)
         state.muted.removeValue(forKey: reference.key)
+    }
+
+    mutating func exclude(_ reference: AlertReference) {
+        // Turning a calendar off cancels its reservations, not the user's mute or delivered stages.
+        state.snoozes.removeValue(forKey: reference.key)
     }
 
     mutating func reconcile(_ alert: ScheduledAlert) {
@@ -139,5 +156,14 @@ struct AlertStateFile {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let data = try JSONEncoder().encode(state)
         try data.write(to: url, options: .atomic)
+    }
+
+    func restoringMutedAlert(in scheduler: AlertScheduler, alert: ScheduledAlert, now: Date,
+                            offsets: [Int]) throws -> AlertScheduler? {
+        var restored = scheduler
+        restored.reconcile(alert)
+        guard restored.unmute(alert.reference, now: now, offsets: offsets) else { return nil }
+        try save(restored.state)
+        return restored
     }
 }

@@ -51,7 +51,17 @@ struct AlertSchedulingTests {
             ("모드 저장과 재시작 시 남은 시간 복원", modePersistence),
             ("일반·회의 모드의 표시 화면 정책", meetingPolicy),
             ("발표 지정 화면과 연결 해제 시 내용 숨김", presentationPolicy),
-            ("발표 중 메뉴 제목 숨김과 모드별 알림음", modePrivacy)
+            ("발표 중 메뉴 제목 숨김과 모드별 알림음", modePrivacy),
+            ("다시 켜기는 지나간 단계를 재생하지 않고 다음 단계부터 표시", unmuteFuture),
+            ("다시 켜기 저장 복원과 다른 회차 상태 보존", unmutePersistence),
+            ("지난 일정 복구와 중복 복구의 안전한 처리", unmuteExpired),
+            ("알림 상태의 권한·선택 해제·꺼짐 구분", statusReasons),
+            ("알림 상태의 대기·다시 알림·종료 구분", statusScheduling),
+            ("캘린더 재선택과 개별 알림 끄기의 독립 상태", statusSelectionRecovery),
+            ("권한·선택·미리알림 설정 안내", statusIssues),
+            ("일정 시각 변경 시 옛 표시 기록을 적용하지 않음", statusMoved),
+            ("복구 저장 실패 시 알림 끄기 상태 보존", unmuteSaveFailure),
+            ("캘린더 제외 시 예약만 취소하고 개별 끄기·표시 기록 보존", excludedState)
         ]
         for (name, test) in tests {
             try test()
@@ -489,5 +499,150 @@ struct AlertSchedulingTests {
         try expect(!session.allowsSound && session.menuTitle("고객 비밀 일정", reminder: false) == "예정된 일정", "발표 중 메뉴 제목 숨김")
         session.selectPresentationDisplay("private")
         try expect(session.menuTitle("개인 할 일", reminder: true) == "예정된 할 일", "지정 화면이 있어도 공유될 수 있는 메뉴바는 계속 숨김")
+    }
+
+    static func unmuteFuture() throws {
+        var scheduler = AlertScheduler()
+        let a = alert()
+        _ = scheduler.deliveries(for: [a], now: start.addingTimeInterval(-600), offsets: [10, 5, 0])
+        scheduler.mute(a)
+        let now = start.addingTimeInterval(-420)
+        try expect(scheduler.unmute(a.reference, now: now, offsets: [10, 5, 0]), "해당 회차만 복구")
+        try expect(scheduler.deliveries(for: [a], now: now, offsets: [10, 5, 0]).isEmpty, "복구 직후 지난 알림을 띄우지 않음")
+        try expect(scheduler.deliveries(for: [a], now: start.addingTimeInterval(-300), offsets: [10, 5, 0]).first?.offset == 5, "다음 남은 5분 전 알림")
+        try expect(scheduler.deliveries(for: [a], now: start, offsets: [10, 5, 0]).first?.offset == 0, "정각 알림도 복구")
+    }
+
+    static func unmutePersistence() throws {
+        let a = alert(occurrence: start), other = alert("other"), next = alert(start: start.addingTimeInterval(86400), occurrence: start.addingTimeInterval(86400))
+        var scheduler = AlertScheduler()
+        [a, other, next].forEach { scheduler.mute($0) }
+        _ = scheduler.unmute(a.reference, now: start.addingTimeInterval(-420), offsets: [10, 5, 0])
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = AlertStateFile(url: directory.appendingPathComponent("alerts.json"))
+        try file.save(scheduler.state)
+        var restored = AlertScheduler(state: try file.load())
+        try expect(Set(restored.state.muted.keys) == Set([other.key, next.key]), "다른 일정과 다른 반복 회차를 바꾸지 않음")
+        try expect(restored.deliveries(for: [a, other], now: start.addingTimeInterval(-420), offsets: [10, 5, 0]).isEmpty, "재시작도 지난 단계 재생 금지")
+        try expect(restored.deliveries(for: [a, other], now: start.addingTimeInterval(-300), offsets: [10, 5, 0]).map { $0.alert.key } == [a.key], "복구한 회차만 표시")
+    }
+
+    static func unmuteExpired() throws {
+        var scheduler = AlertScheduler()
+        let a = alert()
+        scheduler.mute(a)
+        try expect(scheduler.unmute(a.reference, now: start.addingTimeInterval(300), offsets: [10, 5, 0]), "지난 일정도 끄기 기록 해제")
+        try expect(!scheduler.unmute(a.reference, now: start.addingTimeInterval(300), offsets: [10, 5, 0]), "중복 요청은 새 상태를 만들지 않음")
+        try expect(scheduler.deliveries(for: [a], now: start.addingTimeInterval(300), offsets: [10, 5, 0]).isEmpty, "이미 끝난 알림을 뒤늦게 생성하지 않음")
+    }
+
+    static func statusSource(_ item: ScheduledAlert = alert(), available: Bool = true, allDay: Bool = false,
+                             canceled: Bool = false, declined: Bool = false) -> AlertStatusSource {
+        AlertStatusSource(alert: item, title: "가상 일정", calendar: "업무", account: "가상 계정", available: available,
+                          allDay: allDay, canceled: canceled, declined: declined)
+    }
+
+    static func statusReasons() throws {
+        var config = Config(), scheduler = AlertScheduler()
+        scheduler.mute(alert())
+        func row(_ source: AlertStatusSource, access: Bool = true) -> AlertStatusRow {
+            AlertStatusRow.make(source: source, config: config, state: scheduler.state,
+                                eventsAccess: access, remindersAccess: true, now: start.addingTimeInterval(-900))
+        }
+        try expect(row(statusSource()).reason == .muted && row(statusSource()).canRestore, "개별 끄기는 복구 가능")
+        config.selectedCalendarIDs = []
+        let excluded = row(statusSource())
+        try expect(excluded.reason == .calendarExcluded && excluded.isMuted && !excluded.canRestore, "선택 해제와 끄기가 겹치면 먼저 캘린더 선택 안내")
+        try expect(row(statusSource(), access: false).reason == .permission, "권한 문제를 선택 문제와 구분")
+        config.selectedCalendarIDs = nil
+        try expect(row(statusSource(available: false)).reason == .unavailable, "동기화·삭제 등 확인 불가 구분")
+        try expect(row(statusSource(allDay: true)).reason == .allDay, "종일 일정 제외 안내")
+        try expect(row(statusSource(canceled: true)).reason == .canceled, "취소 일정 제외 안내")
+        try expect(row(statusSource(declined: true)).reason == .declined, "거절 일정 제외 안내")
+        config.includeReminders = false
+        try expect(row(statusSource(alert(kind: .reminder))).reason == .remindersDisabled, "미리알림 포함 꺼짐 구분")
+    }
+
+    static func statusScheduling() throws {
+        let config = Config(), source = statusSource()
+        var scheduler = AlertScheduler()
+        func row(_ now: Date) -> AlertStatusRow {
+            AlertStatusRow.make(source: source, config: config, state: scheduler.state, eventsAccess: true, remindersAccess: true, now: now)
+        }
+        try expect(row(start.addingTimeInterval(-900)).reason == .scheduled(start.addingTimeInterval(-600)), "첫 예정 시각 표시")
+        try expect(row(start.addingTimeInterval(-420)).reason == .ready, "놓친 단계가 있으면 다음 조회 처리 대기")
+        _ = scheduler.deliveries(for: [alert()], now: start.addingTimeInterval(-420), offsets: [10, 5, 0])
+        try expect(row(start.addingTimeInterval(-420)).reason == .scheduled(start.addingTimeInterval(-300)), "이미 처리한 단계와 다음 단계 구분")
+        scheduler.snooze(alert(), until: start.addingTimeInterval(300))
+        try expect(row(start).reason == .snoozed(start.addingTimeInterval(300)), "명시적인 다시 알림 예약 우선")
+        try expect(row(start.addingTimeInterval(500)).reason == .finished, "오래 지난 예약은 표시 예정으로 안내하지 않음")
+    }
+
+    static func statusSelectionRecovery() throws {
+        var config = Config(), scheduler = AlertScheduler()
+        scheduler.mute(alert())
+        config.selectedCalendarIDs = []
+        let off = AlertStatusRow.make(source: statusSource(), config: config, state: scheduler.state, eventsAccess: true, remindersAccess: true, now: start)
+        config.selectedCalendarIDs = ["work"]
+        let selected = AlertStatusRow.make(source: statusSource(), config: config, state: scheduler.state, eventsAccess: true, remindersAccess: true, now: start)
+        try expect(off.reason == .calendarExcluded && selected.reason == .muted && selected.canRestore, "선택과 개별 복구를 구분")
+        try expect(scheduler.state.muted.count == 1, "상태 확인 자체가 사용자 선택을 바꾸지 않음")
+    }
+
+    static func statusIssues() throws {
+        let snapshot = AlertStatusSnapshot(rows: [], eventsAccess: true, remindersAccess: false, includesReminders: true,
+            selectedCalendars: 0, unavailableCalendars: 2, lastTickAt: nil, modeLabel: "일반 모드", redacted: false)
+        try expect(snapshot.issues.count == 3 && snapshot.issues.contains { $0.contains("선택되지") } && snapshot.issues.contains { $0.contains("미리알림") }, "각 설정·권한 문제를 별도 안내")
+        let disabled = AlertStatusSnapshot(rows: [], eventsAccess: false, remindersAccess: false, includesReminders: false,
+            selectedCalendars: 0, unavailableCalendars: 2, lastTickAt: nil, modeLabel: "일반 모드", redacted: false)
+        try expect(disabled.issues.count == 2 && !disabled.issues.contains { $0.contains("찾을 수") }, "권한 없음을 캘린더 삭제로 단정하지 않음")
+    }
+
+    static func statusMoved() throws {
+        var scheduler = AlertScheduler()
+        _ = scheduler.deliveries(for: [alert()], now: start.addingTimeInterval(-600), offsets: [10, 5, 0])
+        let moved = alert(start: start.addingTimeInterval(7200))
+        let row = AlertStatusRow.make(source: statusSource(moved), config: Config(), state: scheduler.state,
+            eventsAccess: true, remindersAccess: true, now: start)
+        try expect(row.reason == .scheduled(moved.start.addingTimeInterval(-600)), "옛 시작 시각의 표시 기록은 새 시각에 적용하지 않음")
+    }
+
+    static func unmuteSaveFailure() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let blocker = directory.appendingPathComponent("not-a-directory")
+        try Data("block".utf8).write(to: blocker)
+        let file = AlertStateFile(url: blocker.appendingPathComponent("alerts.json"))
+        var scheduler = AlertScheduler()
+        scheduler.mute(alert())
+        var failed = false
+        do { _ = try file.restoringMutedAlert(in: scheduler, alert: alert(), now: start.addingTimeInterval(-420), offsets: [10, 5, 0]) }
+        catch { failed = true }
+        try expect(failed && scheduler.state.muted[alert().key] != nil, "저장할 수 없으면 사용자 상태를 바꾸지 않음")
+        let valid = AlertStateFile(url: directory.appendingPathComponent("alerts.json"))
+        guard let restored = try valid.restoringMutedAlert(in: scheduler, alert: alert(), now: start.addingTimeInterval(-420), offsets: [10, 5, 0]) else {
+            throw TestFailure(description: "정상 저장은 복구 결과를 반환해야 함")
+        }
+        let persisted = try valid.load()
+        try expect(restored.state == persisted && persisted.muted.isEmpty, "복구 결과와 디스크가 동일")
+    }
+
+    static func excludedState() throws {
+        var scheduler = AlertScheduler()
+        let a = alert("muted"), b = alert("snoozed")
+        let earlier = start.addingTimeInterval(-600)
+        _ = scheduler.deliveries(for: [a, b], now: earlier, offsets: [10, 5, 0])
+        scheduler.mute(a)
+        scheduler.snooze(b, until: start)
+        scheduler.exclude(a.reference)
+        scheduler.exclude(b.reference)
+        try expect(scheduler.state.snoozes.isEmpty && scheduler.state.muted[a.key] != nil && scheduler.state.fired.count == 2,
+                   "선택 해제는 예약만 취소하고 이미 표시한 단계와 사용자의 개별 끄기는 유지")
+        try expect(scheduler.deliveries(for: [a, b], now: earlier.addingTimeInterval(30), offsets: [10, 5, 0]).isEmpty,
+                   "재선택 직후 옛 단계가 중복 재생되지 않음")
+        try expect(scheduler.deliveries(for: [a, b], now: start.addingTimeInterval(-300), offsets: [10, 5, 0]).map { $0.alert.key } == [b.key],
+                   "개별 끄기는 계속 유지하고 나머지 일정의 다음 단계만 허용")
     }
 }

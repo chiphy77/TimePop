@@ -9,6 +9,7 @@ swiftc -swift-version 5 -O -parse-as-library \
   -module-cache-path "$TEST_DIR/module-cache" \
   Sources/Configuration.swift Sources/AlertScheduling.swift Sources/AlertInbox.swift \
   Sources/AlertMode.swift Sources/CompactAlert.swift Sources/AlertModeMenu.swift \
+  Sources/AlertStatus.swift Sources/AlertStatusWindowController.swift \
   Sources/AlertItem.swift Sources/AlertFormatting.swift Sources/AlertDashboard.swift Sources/AlertPresenter.swift \
   Tests/AlertDashboardTests.swift -framework Cocoa -o "$TEST_DIR/TimePopAlertTests"
 "$TEST_DIR/TimePopAlertTests" "$@"

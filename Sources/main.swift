@@ -64,6 +64,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var cachedReminders: [AlertItem] = []
     private var previews: [String: AlertItem] = [:]
     private var settingsWindow: SettingsWindowController?
+    private var alertStatusWindow: AlertStatusWindowController?
+    private var scheduledTestKey: String?
+    private var scheduledTestTimer: Timer?
     private var refreshing = false
     private var refreshRequested = false
     private var sourceRevision = 0
@@ -217,6 +220,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if let alert = tracking[key] { scheduler.cancel(alert.reference) }
                 items.removeValue(forKey: key)
                 presenter.remove(key: key)
+            case .excluded:
+                if let alert = tracking[key] { scheduler.exclude(alert.reference) }
+                items.removeValue(forKey: key)
+                presenter.remove(key: key)
             case .unavailable:
                 items.removeValue(forKey: key)
                 presenter.remove(key: key)
@@ -230,6 +237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         persistScheduler()
         // A batch produces one sound even if many schedules become due together.
         if !deliveries.isEmpty {
+            lastDiagnosticAt = .distantPast
             let sound = deliveries.contains(where: { $0.offset == 0 }) ? "Hero" : "Glass"
             // Calendar and reminder results may arrive separately for the same time.
             if modeSession.allowsSound && now.timeIntervalSince(lastAlertSoundAt) >= 2 {
@@ -243,6 +251,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let activePreviews = Set(presenter.items.keys).union(scheduler.state.snoozes.keys).union(scheduler.state.muted.keys)
         previews = previews.filter { activePreviews.contains($0.key) }
         updateStatusTitle(now: now)
+        if alertStatusWindow?.window?.isVisible == true { alertStatusWindow?.reload() }
     }
 
     private func recordDiagnostics() {
@@ -251,7 +260,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let report = AlertRuntimeDiagnostics(recordedAt: now, launchedAt: launchedAt,
             lastTickAt: lastTickAt, lastReminderFetchAt: lastReminderFetchAt, reminderFetchPending: refreshing,
             eventCandidates: eventCandidates, reminderCandidates: cachedReminders.count,
-            deliveries: deliveryCount, pendingAlerts: presenter.inbox.alerts.count,
+            deliveries: deliveryCount,
+            mutedAlerts: scheduler.state.muted.values.filter { $0.reference.kind != .preview }.count,
+            snoozedAlerts: scheduler.state.snoozes.values.filter { $0.alert.reference.kind != .preview }.count,
+            pendingAlerts: presenter.inbox.alerts.count,
             visibleWindows: presenter.windows.count + presenter.compactWindows.count,
             mode: modeSession.mode.rawValue, calendar: provider.diagnostics(now: now, config: CFG))
         do {
@@ -326,6 +338,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(mi)
         }
         menu.addItem(.separator())
+        let mutedCount = scheduler.state.muted.values.filter { $0.reference.kind != .preview }.count
+        let statusTitle = mutedCount == 0 ? "알림 상태…" : "알림 상태… (꺼둔 \(mutedCount)개)"
+        let alertStatusItem = NSMenuItem(title: statusTitle, action: #selector(openAlertStatus), keyEquivalent: "")
+        alertStatusItem.target = self
+        menu.addItem(alertStatusItem)
         if !presenter.inbox.alerts.isEmpty {
             let reopen = NSMenuItem(title: "알림 \(presenter.inbox.alerts.count)개 다시 보기", action: #selector(reopenAlerts), keyEquivalent: "")
             reopen.target = self
@@ -383,7 +400,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func selectMode(_ mode: AlertMode, minutes: Int) {
         modeSession.start(mode, minutes: minutes, now: Date())
-        if mode == .presentation { settingsWindow?.window?.orderOut(nil) }
+        if mode == .presentation {
+            settingsWindow?.window?.orderOut(nil)
+            alertStatusWindow?.window?.orderOut(nil)
+            alertStatusWindow?.reload()
+        }
         applyModeSelection()
     }
 
@@ -412,6 +433,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async { [weak self] in self?.tick() }
         }
         return provider.settingsSnapshot(config: CFG)
+    }
+
+    private func alertStatusSnapshot() -> AlertStatusSnapshot {
+        let settings = settingsSnapshot()
+        let now = Date()
+        let tracking = Array(scheduler.state.muted.values) + scheduler.state.snoozes.values.map { $0.alert }
+        let sources = provider.statusSources(now: now, tracking: tracking, reminders: cachedReminders)
+        let rows = sources.map {
+            AlertStatusRow.make(source: $0, config: CFG, state: scheduler.state,
+                eventsAccess: eventsOK, remindersAccess: remindersOK, now: now)
+        }
+        let selection = CalendarSelection(config: CFG, calendars: settings.calendars)
+        return AlertStatusSnapshot(rows: rows, eventsAccess: eventsOK, remindersAccess: remindersOK,
+            includesReminders: CFG.includeReminders,
+            selectedCalendars: settings.calendars.filter { selection.selectedIDs.contains($0.id) }.count,
+            unavailableCalendars: selection.unavailableIDs(in: settings.calendars).count,
+            lastTickAt: lastTickAt, modeLabel: modeSession.label(now: now), redacted: modeSession.hidesMenuTitles)
+    }
+
+    @objc func openAlertStatus() {
+        if let alertStatusWindow { alertStatusWindow.present(); return }
+        let controller = AlertStatusWindowController(loadSnapshot: { [weak self] in
+            self?.alertStatusSnapshot() ?? AlertStatusSnapshot(rows: [], eventsAccess: false, remindersAccess: false,
+                includesReminders: true, selectedCalendars: 0, unavailableCalendars: 0,
+                lastTickAt: nil, modeLabel: "", redacted: true)
+        }, restoreAlert: { [weak self] reference in
+            guard let self, let row = self.alertStatusSnapshot().rows.first(where: { $0.source.alert.reference == reference }),
+                  row.isMuted, row.canRestore, !self.modeSession.hidesMenuTitles else { throw AlertRestoreError.unavailable }
+            // Keep the old state if an atomic save fails, so the UI never promises a failed change.
+            let result: AlertScheduler?
+            do { result = try self.stateFile.restoringMutedAlert(in: self.scheduler, alert: row.source.alert, now: Date(), offsets: OFFSETS) }
+            catch { log("알림 복구 저장 실패: \(error)"); throw AlertRestoreError.saving }
+            guard let restored = result else { throw AlertRestoreError.unavailable }
+            self.scheduler = restored
+            self.lastSavedState = restored.state
+            self.lastDiagnosticAt = .distantPast
+            self.tick()
+        }, openSettings: { [weak self] in self?.openSettings() },
+           openPermissions: { [weak self] reminder in self?.openAlertPermissions(reminder: reminder) },
+           scheduleTest: { [weak self] in self?.scheduleTestAlert() })
+        controller.onClose = { [weak self] in self?.alertStatusWindow = nil }
+        alertStatusWindow = controller
+        controller.present()
+    }
+
+    private func openAlertPermissions(reminder: Bool) {
+        let kind: EKEntityType = reminder ? .reminder : .event
+        if EKEventStore.authorizationStatus(for: kind) == .notDetermined {
+            let completion: (Bool, Error?) -> Void = { [weak self] _, _ in
+                DispatchQueue.main.async { self?.sourceChanged() }
+            }
+            if reminder { store.requestFullAccessToReminders(completion: completion) }
+            else { store.requestFullAccessToEvents(completion: completion) }
+        } else {
+            let pane = reminder ? "Privacy_Reminders" : "Privacy_Calendars"
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)")!)
+        }
+    }
+
+    private func scheduleTestAlert() {
+        scheduledTestTimer?.invalidate()
+        if let key = scheduledTestKey, let previous = previews.removeValue(forKey: key) {
+            scheduler.cancel(previous.reference)
+            presenter.remove(key: key)
+        }
+        let start = Date().addingTimeInterval(30)
+        let item = AlertItem(reference: AlertReference(kind: .preview, calendarID: "preview", itemID: UUID().uuidString, occurrence: nil),
+            title: "테스트 · 예약 알림", start: start, end: start.addingTimeInterval(1800), location: nil,
+            notes: "알림 예약과 화면 표시를 확인하는 테스트입니다.", meetingURL: nil,
+            calendarName: "테스트", color: .systemBlue, isReminder: false, eventID: nil)
+        previews[item.key] = item
+        scheduledTestKey = item.key
+        scheduler.snooze(item.scheduled, until: start)
+        persistScheduler()
+        let timer = Timer(fire: start, interval: 0, repeats: false) { [weak self] _ in self?.tick() }
+        scheduledTestTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        tick()
     }
 
     @objc func openSettings() {
